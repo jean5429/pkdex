@@ -6,9 +6,15 @@ require_once __DIR__ . '/src/bootstrap.php';
 
 $repository = new PokemonRepository((new Database($config['db']))->pdo());
 $search = isset($_GET['search']) ? (string) $_GET['search'] : '';
-$requestedVersion = isset($_GET['version']) ? trim((string) $_GET['version']) : '';
-$selectedGen = isset($_GET['gen']) ? trim((string) $_GET['gen']) : 'all';
-$requestedLanguage = isset($_GET['language']) ? trim((string) $_GET['language']) : 'en';
+$requestedVersion = isset($_GET['version'])
+    ? trim((string) $_GET['version'])
+    : (isset($_COOKIE['pkdex_version']) ? trim((string) $_COOKIE['pkdex_version']) : '');
+$selectedGen = isset($_GET['gen'])
+    ? trim((string) $_GET['gen'])
+    : (isset($_COOKIE['pkdex_gen']) ? trim((string) $_COOKIE['pkdex_gen']) : 'all');
+$requestedLanguage = isset($_GET['language'])
+    ? trim((string) $_GET['language'])
+    : (isset($_COOKIE['pkdex_language']) ? trim((string) $_COOKIE['pkdex_language']) : 'en');
 $selectedLanguage = in_array($requestedLanguage, ['en', 'ja'], true) ? $requestedLanguage : 'en';
 
 $allowedVersions = pkdexGameVersions();
@@ -23,6 +29,31 @@ $selectedVersion = in_array($requestedVersion, $availableVersions, true)
     : ($availableVersions[0] ?? '');
 if ($selectedGen !== 'all' && !array_key_exists($selectedGen, $generationFilters)) {
     $selectedGen = 'all';
+}
+
+if ($selectedVersion !== '') {
+    setcookie('pkdex_version', $selectedVersion, [
+        'expires' => time() + 31536000,
+        'path' => '/',
+        'samesite' => 'Lax',
+        'httponly' => false,
+    ]);
+}
+if ($selectedLanguage !== '') {
+    setcookie('pkdex_language', $selectedLanguage, [
+        'expires' => time() + 31536000,
+        'path' => '/',
+        'samesite' => 'Lax',
+        'httponly' => false,
+    ]);
+}
+if ($selectedGen !== '') {
+    setcookie('pkdex_gen', $selectedGen, [
+        'expires' => time() + 31536000,
+        'path' => '/',
+        'samesite' => 'Lax',
+        'httponly' => false,
+    ]);
 }
 
 $pokemon = $repository->listPokemon($search);
@@ -104,6 +135,13 @@ $text = [
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="PKDex">
+    <meta name="theme-color" content="#2563eb">
+    <link rel="manifest" href="manifest.json">
+    <link rel="apple-touch-icon" href="favicon.svg">
     <link rel="icon" type="image/svg+xml" href="favicon.svg">
     <link rel="shortcut icon" href="favicon.svg">
     <title>PKDex Database Edition</title>
@@ -361,10 +399,95 @@ $text = [
     const STORAGE_VERSION_KEY = 'pkdex:selectedVersion';
     const STORAGE_TAB_KEY = 'pkdex:activeTab';
     const STORAGE_LANGUAGE_KEY = 'pkdex:selectedLanguage';
+    const STORAGE_GEN_KEY = 'pkdex:selectedGen';
+    const STORAGE_THEME_KEY = 'pkdex:theme';
     const initialUrl = new URL(window.location.href);
     const queryTab = initialUrl.searchParams.get('tab');
 
-    const STORAGE_THEME_KEY = 'pkdex:theme';
+    function setCookie(name, value, days = 365) {
+        try {
+            const expires = new Date(Date.now() + days * 864e5).toUTCString();
+            document.cookie = `${name}=${encodeURIComponent(value)}; expires=${expires}; path=/; SameSite=Lax`;
+        } catch (error) {}
+    }
+
+    function getCookie(name) {
+        try {
+            const match = document.cookie.match(new RegExp('(^|;\\s*)' + name + '=([^;]*)'));
+            return match ? decodeURIComponent(match[2]) : null;
+        } catch (error) {
+            return null;
+        }
+    }
+
+    function removeCookie(name) {
+        try {
+            document.cookie = `${name}=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/; SameSite=Lax`;
+        } catch (error) {}
+    }
+
+    function getStoredValue(key) {
+        try {
+            const value = window.localStorage.getItem(key);
+            if (value !== null) {
+                return value;
+            }
+        } catch (error) {}
+
+        if (key === STORAGE_VERSION_KEY) return getCookie('pkdex_version');
+        if (key === STORAGE_LANGUAGE_KEY) return getCookie('pkdex_language');
+        if (key === STORAGE_TAB_KEY) return getCookie('pkdex_tab');
+        if (key === STORAGE_GEN_KEY) return getCookie('pkdex_gen');
+        if (key === STORAGE_THEME_KEY) return getCookie('pkdex_theme');
+        return null;
+    }
+
+    function setStoredValue(key, value) {
+        try {
+            window.localStorage.setItem(key, value);
+        } catch (error) {}
+
+        if (key === STORAGE_VERSION_KEY) setCookie('pkdex_version', value);
+        if (key === STORAGE_LANGUAGE_KEY) setCookie('pkdex_language', value);
+        if (key === STORAGE_TAB_KEY) setCookie('pkdex_tab', value);
+        if (key === STORAGE_GEN_KEY) setCookie('pkdex_gen', value);
+        if (key === STORAGE_THEME_KEY) setCookie('pkdex_theme', value);
+    }
+
+    function removeStoredValue(key) {
+        try {
+            window.localStorage.removeItem(key);
+        } catch (error) {}
+
+        if (key === STORAGE_VERSION_KEY) removeCookie('pkdex_version');
+        if (key === STORAGE_LANGUAGE_KEY) removeCookie('pkdex_language');
+        if (key === STORAGE_TAB_KEY) removeCookie('pkdex_tab');
+        if (key === STORAGE_GEN_KEY) removeCookie('pkdex_gen');
+        if (key === STORAGE_THEME_KEY) removeCookie('pkdex_theme');
+    }
+
+    const currentRenderedVersion = <?= json_encode($selectedVersion, JSON_THROW_ON_ERROR) ?>;
+    const availableVersions = <?= json_encode($availableVersions, JSON_THROW_ON_ERROR) ?>;
+    const urlParams = new URLSearchParams(window.location.search);
+    const hasUrlVersion = urlParams.has('version');
+    const savedVersion = getStoredValue(STORAGE_VERSION_KEY);
+
+    // If opened from home screen / direct URL without a ?version= param,
+    // and the user has a previously stored version that differs from the default rendered,
+    // redirect to ensure the correct version moves & TM/HM data are loaded.
+    if (!hasUrlVersion && savedVersion && availableVersions.includes(savedVersion) && savedVersion !== currentRenderedVersion) {
+        urlParams.set('version', savedVersion);
+        setCookie('pkdex_version', savedVersion);
+        const nextQuery = urlParams.toString();
+        const nextUrl = window.location.pathname + (nextQuery ? '?' + nextQuery : '') + window.location.hash;
+        window.location.replace(nextUrl);
+        return;
+    }
+
+    if (currentRenderedVersion) {
+        setStoredValue(STORAGE_VERSION_KEY, currentRenderedVersion);
+    }
+
     const themeToggle = document.getElementById('theme-toggle');
 
     function applyTheme(theme) {
@@ -384,34 +507,16 @@ $text = [
         setStoredValue(STORAGE_THEME_KEY, next);
     });
 
-    function getStoredValue(key) {
-        try {
-            return window.localStorage.getItem(key);
-        } catch (error) {
-            return null;
-        }
-    }
-
-    function setStoredValue(key, value) {
-        try {
-            window.localStorage.setItem(key, value);
-        } catch (error) {
-            // Ignore storage errors (private mode / blocked storage) to keep UI functional.
-        }
-    }
-
-    function removeStoredValue(key) {
-        try {
-            window.localStorage.removeItem(key);
-        } catch (error) {
-            // Ignore storage errors (private mode / blocked storage) to keep UI functional.
-        }
-    }
-
     const savedTab = getStoredValue(STORAGE_TAB_KEY);
     const savedLanguage = getStoredValue(STORAGE_LANGUAGE_KEY);
+    const savedGen = getStoredValue(STORAGE_GEN_KEY);
+    const generationFilterKeys = <?= json_encode(array_keys($generationFilters), JSON_THROW_ON_ERROR) ?>;
 
     let activeGen = <?= json_encode($selectedGen, JSON_THROW_ON_ERROR) ?>;
+    if (savedGen && (savedGen === 'all' || generationFilterKeys.includes(savedGen))) {
+        activeGen = savedGen;
+    }
+
     let activeLanguage = <?= json_encode($selectedLanguage, JSON_THROW_ON_ERROR) ?>;
     if (savedLanguage === 'en' || savedLanguage === 'ja') {
         activeLanguage = savedLanguage;
@@ -730,6 +835,7 @@ $text = [
 
         setStoredValue(STORAGE_TAB_KEY, activeTab);
         setStoredValue(STORAGE_LANGUAGE_KEY, activeLanguage);
+        setStoredValue(STORAGE_GEN_KEY, activeGen);
 
         const query = url.searchParams.toString();
         const targetUrl = query === '' ? url.pathname : (url.pathname + '?' + query);
@@ -755,6 +861,7 @@ $text = [
     genButtons.forEach((button) => {
         button.addEventListener('click', () => {
             activeGen = button.dataset.genLabel || 'all';
+            setStoredValue(STORAGE_GEN_KEY, activeGen);
             setActiveGenButton();
             applyFilters();
         });
@@ -852,6 +959,7 @@ $text = [
 
     setStoredValue(STORAGE_TAB_KEY, activeTab);
     setStoredValue(STORAGE_LANGUAGE_KEY, activeLanguage);
+    setStoredValue(STORAGE_GEN_KEY, activeGen);
     applyLanguage();
     setActiveTab();
     setActiveGenButton();

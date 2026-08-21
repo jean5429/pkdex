@@ -32,7 +32,9 @@ $hiddenMachineMoves = [
 $formatMachineType = static function (string $moveName) use ($hiddenMachineMoves): string {
     return in_array(strtolower($moveName), $hiddenMachineMoves, true) ? 'HM' : 'TM';
 };
-$selectedVersion = isset($_GET['version']) ? trim((string) $_GET['version']) : '';
+$selectedVersion = isset($_GET['version'])
+    ? trim((string) $_GET['version'])
+    : (isset($_COOKIE['pkdex_version']) ? trim((string) $_COOKIE['pkdex_version']) : '');
 $selectedMethod = isset($_GET['method']) ? trim((string) $_GET['method']) : 'level-up';
 $availableMethods = ['level-up', 'machine'];
 $allowedVersions = pkdexGameVersions();
@@ -56,7 +58,15 @@ if ($pokemon !== null) {
     if ($selectedVersion === '' || !in_array($selectedVersion, $versionGroups, true)) {
         $selectedVersion = $versionGroups[0] ?? '';
     }
+}
 
+if (isset($_GET['version']) && in_array($selectedVersion, $allowedVersions, true)) {
+    setcookie('pkdex_version', $selectedVersion, [
+        'expires' => time() + 31536000,
+        'path' => '/',
+        'samesite' => 'Lax',
+        'httponly' => false,
+    ]);
 }
 
 $currentMoves = [];
@@ -249,6 +259,13 @@ if ($pokemon !== null && $pokemon['evolution_chain'] !== []) {
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="PKDex">
+    <meta name="theme-color" content="#2563eb">
+    <link rel="manifest" href="manifest.json">
+    <link rel="apple-touch-icon" href="favicon.svg">
     <link rel="icon" type="image/svg+xml" href="favicon.svg">
     <link rel="shortcut icon" href="favicon.svg">
     <title>Pokémon details</title>
@@ -550,6 +567,13 @@ if ($pokemon !== null && $pokemon['evolution_chain'] !== []) {
         const themeToggle = document.getElementById('theme-toggle');
         const STORAGE_THEME_KEY = 'pkdex:theme';
 
+        const setCookie = (name, value, days = 365) => {
+            try {
+                const expires = new Date(Date.now() + days * 864e5).toUTCString();
+                document.cookie = `${name}=${encodeURIComponent(value)}; expires=${expires}; path=/; SameSite=Lax`;
+            } catch (e) {}
+        };
+
         const applyTheme = (theme) => {
             const normalized = theme === 'light' ? 'light' : 'dark';
             document.documentElement.dataset.theme = normalized;
@@ -573,6 +597,7 @@ if ($pokemon !== null && $pokemon['evolution_chain'] !== []) {
             } catch (error) {
                 // Ignore storage issues.
             }
+            setCookie('pkdex_theme', next);
         });
 
         const showLoadingOverlay = () => {
@@ -723,6 +748,16 @@ if ($pokemon !== null && $pokemon['evolution_chain'] !== []) {
             });
 
             versionSelect?.addEventListener('change', () => {
+                const nextVersion = versionSelect.value;
+                if (nextVersion) {
+                    try {
+                        localStorage.setItem('pkdex:selectedVersion', nextVersion);
+                    } catch (e) {}
+                    try {
+                        const expires = new Date(Date.now() + 365 * 864e5).toUTCString();
+                        document.cookie = `pkdex_version=${encodeURIComponent(nextVersion)}; expires=${expires}; path=/; SameSite=Lax`;
+                    } catch (e) {}
+                }
                 versionSelect.form?.submit();
             });
 
