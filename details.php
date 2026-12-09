@@ -842,6 +842,59 @@ $text = [
     const STORAGE_LANGUAGE_KEY = 'pkdex:selectedLanguage';
     const STORAGE_VERSION_KEY = 'pkdex:selectedVersion';
 
+    // Track exact navigation depth from index.php in per-entry history.state for 0ms bfcache Back navigation.
+    let historyDepth = 0;
+    try {
+        const currentState = window.history.state && typeof window.history.state === 'object' ? window.history.state : {};
+        if (typeof currentState.pkdexDepth === 'number' && currentState.pkdexDepth >= 1) {
+            historyDepth = currentState.pkdexDepth;
+        } else {
+            const pendingDepth = Number(sessionStorage.getItem('pkdex:pendingDepth') || '0');
+            if (pendingDepth >= 1) {
+                historyDepth = pendingDepth;
+                window.history.replaceState({ ...currentState, pkdexDepth: historyDepth }, '', window.location.href);
+            }
+        }
+        sessionStorage.removeItem('pkdex:pendingDepth');
+    } catch (e) {}
+
+    const backToMainListLink = document.getElementById('back-to-main-list');
+    backToMainListLink?.addEventListener('click', (e) => {
+        if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+        try {
+            const indexLanguage = sessionStorage.getItem('pkdex:indexLanguage');
+            if (historyDepth >= 1 && window.history.length > historyDepth && indexLanguage === activeLanguage) {
+                e.preventDefault();
+                sessionStorage.setItem('pkdex:restoreScroll', '1');
+                window.history.go(-historyDepth);
+                return;
+            }
+            const originHref = sessionStorage.getItem('pkdex:indexOriginHref');
+            if (originHref) {
+                const target = new URL(originHref, window.location.origin);
+                const latestVer = localStorage.getItem(STORAGE_VERSION_KEY);
+                if (latestVer) target.searchParams.set('version', latestVer);
+                if (activeLanguage !== 'en') target.searchParams.set('language', activeLanguage);
+                else target.searchParams.delete('language');
+                sessionStorage.setItem('pkdex:restoreScroll', '1');
+                backToMainListLink.href = target.pathname + (target.searchParams.toString() ? '?' + target.searchParams.toString() : '');
+            }
+        } catch (err) {}
+    });
+
+    // Propagate incremented depth when hopping to another Pokémon via Prev/Next/Evolution links.
+    const markNextHop = () => {
+        if (historyDepth >= 1) {
+            try { sessionStorage.setItem('pkdex:pendingDepth', String(historyDepth + 1)); } catch (e) {}
+        }
+    };
+    document.querySelectorAll('.neighbor-link, .evo-link').forEach((link) => {
+        link.addEventListener('click', (e) => {
+            if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+            markNextHop();
+        });
+    });
+
     const setCookie = (name, value, days = 365) => {
         try {
             const expires = new Date(Date.now() + days * 864e5).toUTCString();
@@ -869,7 +922,10 @@ $text = [
 
     languageSelector?.addEventListener('change', () => {
         const nextLang = languageSelector.value === 'ja' ? 'ja' : 'en';
-        try { localStorage.setItem(STORAGE_LANGUAGE_KEY, nextLang); } catch (e) {}
+        try {
+            localStorage.setItem(STORAGE_LANGUAGE_KEY, nextLang);
+            sessionStorage.removeItem('pkdex:pendingDepth');
+        } catch (e) {}
         setCookie('pkdex_language', nextLang);
         const url = new URL(window.location.href);
         if (nextLang !== 'en') url.searchParams.set('language', nextLang); else url.searchParams.delete('language');
@@ -882,10 +938,16 @@ $text = [
         if (e.metaKey || e.ctrlKey || e.altKey) return;
         if (e.key === 'ArrowLeft') {
             const prev = document.getElementById('prev-pokemon-link');
-            if (prev) window.location.href = prev.href;
+            if (prev) {
+                markNextHop();
+                window.location.href = prev.href;
+            }
         } else if (e.key === 'ArrowRight') {
             const next = document.getElementById('next-pokemon-link');
-            if (next) window.location.href = next.href;
+            if (next) {
+                markNextHop();
+                window.location.href = next.href;
+            }
         }
     });
 
@@ -1089,7 +1151,7 @@ $text = [
         renderMoves();
         const url = new URL(window.location.href);
         if (activeMethod !== 'level-up') url.searchParams.set('method', activeMethod); else url.searchParams.delete('method');
-        window.history.replaceState(null, '', url.pathname + '?' + url.searchParams.toString());
+        window.history.replaceState(window.history.state, '', url.pathname + '?' + url.searchParams.toString());
     };
 
     methodSwitcher?.querySelectorAll('button[data-method]').forEach((btn) => {
@@ -1112,7 +1174,7 @@ $text = [
 
         const url = new URL(window.location.href);
         url.searchParams.set('version', activeVersion);
-        window.history.replaceState(null, '', url.pathname + '?' + url.searchParams.toString());
+        window.history.replaceState(window.history.state, '', url.pathname + '?' + url.searchParams.toString());
     });
 
     updateMethodCounts();

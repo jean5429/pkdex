@@ -18,6 +18,24 @@ final class PokemonRepository
         return (int) $stmt->fetchColumn();
     }
 
+    public function getCatalogFingerprint(string $gameVersion = ''): string
+    {
+        $stmt = $this->pdo->query("SELECT COUNT(*) AS total_count, COALESCE(MAX(updated_at), '') AS last_updated FROM pokemon");
+        $row = $stmt !== false ? ($stmt->fetch() ?: []) : [];
+        $pokemonCount = (int) ($row['total_count'] ?? 0);
+        $lastUpdated = (string) ($row['last_updated'] ?? '');
+
+        $tmhmCount = 0;
+        if ($gameVersion !== '') {
+            $tmStmt = $this->pdo->prepare('SELECT COUNT(*) FROM game_tmhm WHERE game_version = :game_version');
+            $tmStmt->bindValue(':game_version', pkdexNormalizeGameVersion($gameVersion), PDO::PARAM_STR);
+            $tmStmt->execute();
+            $tmhmCount = (int) $tmStmt->fetchColumn();
+        }
+
+        return $pokemonCount . ':' . $lastUpdated . ':' . $tmhmCount;
+    }
+
     /**
      * @param array<int, string> $gameVersions
      * @return array<int, array<string, mixed>>

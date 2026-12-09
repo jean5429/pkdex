@@ -196,6 +196,10 @@ function pkdexSetPreferenceCookie(string $name, string $value): void
         return;
     }
 
+    if (isset($_COOKIE[$name]) && (string) $_COOKIE[$name] === $value) {
+        return;
+    }
+
     $isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
         || ((int) ($_SERVER['SERVER_PORT'] ?? 0) === 443);
 

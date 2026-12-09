@@ -57,6 +57,29 @@ try {
     pkdexSetPreferenceCookie('pkdex_gen', $selectedGen);
     pkdexSetPreferenceCookie('pkdex_tab', $selectedTab);
 
+    // Fast ETag / 304 Not Modified check to avoid re-querying & re-sending the full catalog on repeat visits.
+    $etagSeed = implode('|', [
+        (string) filemtime(__FILE__),
+        (string) filemtime(__DIR__ . '/src/ViewHelpers.php'),
+        $repository->getCatalogFingerprint($selectedVersion),
+        $selectedLanguage,
+        $selectedVersion,
+        $selectedGen,
+        $selectedType,
+        $selectedTab,
+        $search,
+    ]);
+    $etag = '"' . sha1($etagSeed) . '"';
+    header('Cache-Control: private, max-age=60');
+    header('ETag: ' . $etag);
+    header('Vary: Cookie');
+
+    $clientEtag = isset($_SERVER['HTTP_IF_NONE_MATCH']) ? trim((string) $_SERVER['HTTP_IF_NONE_MATCH']) : '';
+    if ($clientEtag !== '' && ($clientEtag === $etag || $clientEtag === 'W/' . $etag)) {
+        http_response_code(304);
+        exit;
+    }
+
     // Load complete catalog in 2 fast indexed queries so client search/filter/clear is instantaneous.
     $allPokemon = $repository->listPokemon();
     $gameTmhm = $selectedVersion !== '' ? $repository->listGameTmHm($selectedVersion) : [];
@@ -305,6 +328,7 @@ $text = [
                 <label for="version-select" class="block text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">🎮 <?= htmlspecialchars($text['game_version']) ?></label>
                 <select
                     id="version-select"
+                    autocomplete="off"
                     class="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950/70 px-3 py-2.5 text-sm font-semibold text-slate-800 dark:text-slate-100 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/25"
                 >
                     <?php foreach ($availableVersions as $version): ?>
@@ -723,10 +747,11 @@ $text = [
         return card;
     }
 
-    function appendMorePokemon() {
+    function appendMorePokemon(targetCount = null) {
         if (!grid || renderedCount >= filteredPokemon.length) return;
         const fragment = document.createDocumentFragment();
-        const end = Math.min(renderedCount + PAGE_SIZE, filteredPokemon.length);
+        const limit = targetCount !== null ? Math.max(renderedCount + PAGE_SIZE, targetCount) : (renderedCount + PAGE_SIZE);
+        const end = Math.min(limit, filteredPokemon.length);
         for (let i = renderedCount; i < end; i++) {
             fragment.appendChild(buildPokemonCard(filteredPokemon[i]));
         }
@@ -1092,6 +1117,37 @@ $text = [
         window.scrollTo({ top: 0, behavior: 'smooth' });
     });
 
+    // Save list position & mark history depth before navigating into details.php for instant Back navigation.
+    grid?.addEventListener('click', (e) => {
+        if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+        const card = e.target?.closest?.('.pokemon-card');
+        if (!card) return;
+        try {
+            sessionStorage.setItem('pkdex:pendingDepth', '1');
+            sessionStorage.setItem('pkdex:indexOriginHref', window.location.href);
+            sessionStorage.setItem('pkdex:indexLanguage', activeLanguage);
+            sessionStorage.setItem('pkdex:indexScrollY', String(window.scrollY));
+            sessionStorage.setItem('pkdex:indexRenderedCount', String(renderedCount));
+        } catch (err) {}
+    });
+
+    // When restored from browser history/bfcache (Back button / Back to Pokédex), sync version/theme & dropdown state.
+    window.addEventListener('pageshow', (e) => {
+        try { sessionStorage.removeItem('pkdex:pendingDepth'); } catch (err) {}
+        if (versionSelect && versionSelect.value !== activeVersion) {
+            versionSelect.value = activeVersion;
+        }
+        if (!e.persisted) return;
+        const latestTheme = getStoredValue(STORAGE_THEME_KEY);
+        if (latestTheme && latestTheme !== document.documentElement.dataset.theme) {
+            applyTheme(latestTheme);
+        }
+        const latestVersion = getStoredValue(STORAGE_VERSION_KEY);
+        if (latestVersion && availableVersions.includes(latestVersion) && latestVersion !== activeVersion) {
+            selectVersion(latestVersion);
+        }
+    });
+
     // Initial sync (in case localStorage restored a version/gen/tab different from default)
     syncTabUI();
     syncGenUI();
@@ -1101,6 +1157,25 @@ $text = [
     } else {
         renderTmhmTable();
     }
+
+    // Fallback scroll, pagination & version sync when returning from details without bfcache.
+    try {
+        if (sessionStorage.getItem('pkdex:restoreScroll') === '1') {
+            sessionStorage.removeItem('pkdex:restoreScroll');
+            const latestVersion = getStoredValue(STORAGE_VERSION_KEY);
+            if (latestVersion && availableVersions.includes(latestVersion) && latestVersion !== activeVersion) {
+                selectVersion(latestVersion);
+            }
+            const savedCount = Number(sessionStorage.getItem('pkdex:indexRenderedCount') || '0');
+            const savedScrollY = Number(sessionStorage.getItem('pkdex:indexScrollY') || '0');
+            if (savedCount > renderedCount) {
+                appendMorePokemon(savedCount);
+            }
+            if (savedScrollY > 0) {
+                window.requestAnimationFrame(() => window.scrollTo(0, savedScrollY));
+            }
+        }
+    } catch (err) {}
 })();
 </script>
 </body>
