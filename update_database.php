@@ -19,14 +19,11 @@ if ($schemaSql === false) {
 
 $pdo->exec($schemaSql);
 
-// Lightweight compatibility migration for existing installations.
-// $pdo->exec('ALTER TABLE pokemon ADD COLUMN IF NOT EXISTS sprite_shiny_url VARCHAR(255) DEFAULT NULL');
-// $pdo->exec('ALTER TABLE pokemon ADD COLUMN IF NOT EXISTS male_percentage DECIMAL(5,2) DEFAULT NULL');
-// $pdo->exec('ALTER TABLE pokemon ADD COLUMN IF NOT EXISTS female_percentage DECIMAL(5,2) DEFAULT NULL');
-// $pdo->exec('ALTER TABLE pokemon ADD COLUMN IF NOT EXISTS egg_groups VARCHAR(255) DEFAULT NULL');
-// $pdo->exec('CREATE TABLE IF NOT EXISTS game_tmhm (id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, move_name VARCHAR(100) NOT NULL, machine_name VARCHAR(100) NOT NULL, game_version VARCHAR(80) NOT NULL, move_category VARCHAR(20) DEFAULT NULL, move_power SMALLINT UNSIGNED DEFAULT NULL, move_accuracy SMALLINT UNSIGNED DEFAULT NULL, move_pp SMALLINT UNSIGNED DEFAULT NULL, move_max_pp SMALLINT UNSIGNED DEFAULT NULL, makes_contact TINYINT(1) DEFAULT NULL, UNIQUE KEY unique_tmhm_per_version (move_name, machine_name, game_version))');
-
 ensurePokemonJapaneseNameColumn($pdo);
+ensureEvolutionMethodColumn($pdo);
+ensureGameTmhmMetadataColumns($pdo);
+ensureMoveMetadataTable($pdo);
+ensurePerformanceIndexes($pdo);
 
 $baseUrl = rtrim((string) $config['pokeapi']['base_url'], '/');
 $limit = (int) $config['pokeapi']['limit'];
@@ -70,17 +67,11 @@ $statStmt = $pdo->prepare(
      ON DUPLICATE KEY UPDATE base_value = VALUES(base_value)'
 );
 
-
-ensureEvolutionMethodColumn($pdo);
-ensureGameTmhmMetadataColumns($pdo);
-ensureMoveMetadataTable($pdo);
-
 $moveStmt = $pdo->prepare(
     'INSERT INTO pokemon_moves (pokemon_id, move_name, learn_method, level_learned_at, game_version)
      VALUES (:pokemon_id, :move_name, :learn_method, :level_learned_at, :game_version)
      ON DUPLICATE KEY UPDATE move_name = VALUES(move_name)'
 );
-
 
 $locationStmt = $pdo->prepare(
     'INSERT INTO pokemon_locations (pokemon_id, game_version, location_name, max_chance)
@@ -172,8 +163,8 @@ $evolutionInsertStmt = $pdo->prepare(
 
 $total = count($listResponse['results']);
 $processed = 0;
-$processedEvolutionChains = [];
-$moveMachineCache = [];
+$pendingEvolutionChains = [];
+$persistedMoves = [];
 $machineItemCache = [];
 
 echo sprintf("Starting sync from Pokédex #%d (API offset %d) with limit %d.\n", $startFrom, $apiOffset, $limit);
@@ -183,42 +174,94 @@ foreach ($listResponse['results'] as $item) {
         continue;
     }
 
-    $pokemonData = apiGet($item['url']);
-    if (!isset($pokemonData['id']) || !is_int($pokemonData['id'])) {
-        continue;
-    }
-
-    $pokemonId = $pokemonData['id'];
-
-    $speciesData = [];
-    if (isset($pokemonData['species']['url']) && is_string($pokemonData['species']['url'])) {
-        $speciesData = apiGet((string) $pokemonData['species']['url']);
-    }
-
-    $genderRate = isset($speciesData['gender_rate']) ? (int) $speciesData['gender_rate'] : -1;
-    $femalePercentage = ($genderRate >= 0 && $genderRate <= 8) ? round(($genderRate / 8) * 100, 2) : null;
-    $malePercentage = $femalePercentage !== null ? round(100 - $femalePercentage, 2) : null;
-
-    $eggGroupNames = [];
-    foreach (($speciesData['egg_groups'] ?? []) as $eggGroup) {
-        if (!is_array($eggGroup)) {
-            continue;
-        }
-
-        $eggGroupName = isset($eggGroup['name']) ? (string) $eggGroup['name'] : '';
-        if ($eggGroupName === '') {
-            continue;
-        }
-
-        $eggGroupNames[] = $eggGroupName;
-    }
-
-    $eggGroups = $eggGroupNames !== [] ? implode(', ', $eggGroupNames) : null;
-    $nameJapanese = extractJapanesePokemonName($speciesData);
-
-    $pdo->beginTransaction();
-
     try {
+        $pokemonData = apiGet($item['url']);
+        if (!isset($pokemonData['id']) || !is_int($pokemonData['id'])) {
+            continue;
+        }
+
+        $pokemonId = $pokemonData['id'];
+
+        $speciesData = [];
+        if (isset($pokemonData['species']['url']) && is_string($pokemonData['species']['url'])) {
+            $speciesData = apiGet((string) $pokemonData['species']['url']);
+        }
+
+        $genderRate = isset($speciesData['gender_rate']) ? (int) $speciesData['gender_rate'] : -1;
+        $femalePercentage = ($genderRate >= 0 && $genderRate <= 8) ? round(($genderRate / 8) * 100, 2) : null;
+        $malePercentage = $femalePercentage !== null ? round(100 - $femalePercentage, 2) : null;
+
+        $eggGroupNames = [];
+        foreach (($speciesData['egg_groups'] ?? []) as $eggGroup) {
+            if (!is_array($eggGroup)) {
+                continue;
+            }
+
+            $eggGroupName = isset($eggGroup['name']) ? (string) $eggGroup['name'] : '';
+            if ($eggGroupName !== '') {
+                $eggGroupNames[] = $eggGroupName;
+            }
+        }
+
+        $eggGroups = $eggGroupNames !== [] ? implode(', ', $eggGroupNames) : null;
+        $nameJapanese = extractJapanesePokemonName($speciesData);
+
+        // Fetch external move, machine, and encounter data BEFORE opening DB transaction.
+        $newMovesToPersist = [];
+        foreach (($pokemonData['moves'] ?? []) as $move) {
+            $moveName = (string) ($move['move']['name'] ?? '');
+            $moveUrl = (string) ($move['move']['url'] ?? '');
+            if ($moveName === '' || $moveUrl === '' || isset($persistedMoves[$moveName])) {
+                continue;
+            }
+
+            $moveData = apiGet($moveUrl);
+            $machines = [];
+            foreach (($moveData['machines'] ?? []) as $machineData) {
+                if (!is_array($machineData)) {
+                    continue;
+                }
+
+                $machineUrl = isset($machineData['machine']['url']) ? (string) $machineData['machine']['url'] : '';
+                $versionGroup = isset($machineData['version_group']['name']) ? (string) $machineData['version_group']['name'] : '';
+                if ($machineUrl === '' || $versionGroup === '') {
+                    continue;
+                }
+
+                if (!isset($machineItemCache[$machineUrl])) {
+                    $machineItemCache[$machineUrl] = apiGet($machineUrl);
+                }
+
+                $machineDetails = $machineItemCache[$machineUrl];
+                $machineName = isset($machineDetails['item']['name']) ? (string) $machineDetails['item']['name'] : '';
+                if ($machineName === '' || !preg_match('/^(tm|hm)-?\d+/i', $machineName)) {
+                    continue;
+                }
+
+                $machines[] = [
+                    'machine_name' => strtoupper(str_replace('-', '', $machineName)),
+                    'game_version' => $versionGroup,
+                ];
+            }
+
+            $newMovesToPersist[$moveName] = [
+                'data' => $moveData,
+                'machines' => $machines,
+            ];
+        }
+
+        $locationAreasData = apiGet(sprintf('%s/pokemon/%d/encounters', $baseUrl, $pokemonId));
+
+        if ($speciesData !== []) {
+            $chainUrl = isset($speciesData['evolution_chain']['url']) ? (string) $speciesData['evolution_chain']['url'] : '';
+            $chainId = extractIdFromUrl($chainUrl);
+            if ($chainId !== null && !isset($pendingEvolutionChains[$chainId])) {
+                $pendingEvolutionChains[$chainId] = $chainUrl;
+            }
+        }
+
+        $pdo->beginTransaction();
+
         $pokemonStmt->execute([
             ':pokemon_id' => $pokemonId,
             ':name' => (string) $pokemonData['name'],
@@ -254,8 +297,7 @@ foreach ($listResponse['results'] as $item) {
         $deleteMovesStmt->execute([':pokemon_id' => $pokemonId]);
         foreach (($pokemonData['moves'] ?? []) as $move) {
             $moveName = (string) ($move['move']['name'] ?? '');
-            $moveUrl = (string) ($move['move']['url'] ?? '');
-            if ($moveName === '' || $moveUrl === '') {
+            if ($moveName === '') {
                 continue;
             }
 
@@ -283,12 +325,10 @@ foreach ($listResponse['results'] as $item) {
                     ':game_version' => $gameVersion,
                 ]);
             }
+        }
 
-            if (!isset($moveMachineCache[$moveUrl])) {
-                $moveMachineCache[$moveUrl] = apiGet($moveUrl);
-            }
-
-            $moveData = $moveMachineCache[$moveUrl];
+        foreach ($newMovesToPersist as $moveName => $payload) {
+            $moveData = $payload['data'];
             $moveType = isset($moveData['type']['name']) ? (string) $moveData['type']['name'] : null;
             $damageClass = isset($moveData['damage_class']['name']) ? (string) $moveData['damage_class']['name'] : null;
             $power = isset($moveData['power']) && is_numeric($moveData['power']) ? (int) $moveData['power'] : null;
@@ -297,18 +337,14 @@ foreach ($listResponse['results'] as $item) {
             $maxPp = $pp !== null ? (int) floor($pp * 8 / 5) : null;
             $makesContact = null;
             if (isset($moveData['flags']) && is_array($moveData['flags'])) {
+                $makesContact = false;
                 foreach ($moveData['flags'] as $flag) {
                     if (isset($flag['name']) && (string) $flag['name'] === 'contact') {
                         $makesContact = true;
                         break;
                     }
                 }
-
-                if ($makesContact === null) {
-                    $makesContact = false;
-                }
             }
-
 
             $moveMetadataStmt->execute([
                 ':move_name' => $moveName,
@@ -318,51 +354,28 @@ foreach ($listResponse['results'] as $item) {
                 ':move_accuracy' => $accuracy,
                 ':move_pp' => $pp,
                 ':move_max_pp' => $maxPp,
-                ':makes_contact' => $makesContact,
+                ':makes_contact' => $makesContact === null ? null : ($makesContact ? 1 : 0),
             ]);
 
-            foreach (($moveData['machines'] ?? []) as $machineData) {
-                if (!is_array($machineData)) {
-                    continue;
-                }
-
-                $machineUrl = isset($machineData['machine']['url']) ? (string) $machineData['machine']['url'] : '';
-                $versionGroup = isset($machineData['version_group']['name']) ? (string) $machineData['version_group']['name'] : '';
-
-                if ($machineUrl === '' || $versionGroup === '') {
-                    continue;
-                }
-
-                if (!isset($machineItemCache[$machineUrl])) {
-                    $machineItemCache[$machineUrl] = apiGet($machineUrl);
-                }
-
-                $machineDetails = $machineItemCache[$machineUrl];
-                $machineName = isset($machineDetails['item']['name']) ? (string) $machineDetails['item']['name'] : '';
-
-                if ($machineName === '' || !preg_match('/^(tm|hm)-?\d+/i', $machineName)) {
-                    continue;
-                }
-
-                $normalizedMachine = strtoupper(str_replace('-', '', $machineName));
-
+            foreach ($payload['machines'] as $machineRow) {
                 $gameTmhmStmt->execute([
                     ':move_name' => $moveName,
-                    ':machine_name' => $normalizedMachine,
-                    ':game_version' => $versionGroup,
+                    ':machine_name' => $machineRow['machine_name'],
+                    ':game_version' => $machineRow['game_version'],
                     ':move_type' => $moveType,
                     ':move_category' => $damageClass,
                     ':move_power' => $power,
                     ':move_accuracy' => $accuracy,
                     ':move_pp' => $pp,
                     ':move_max_pp' => $maxPp,
-                    ':makes_contact' => $makesContact,
+                    ':makes_contact' => $makesContact === null ? null : ($makesContact ? 1 : 0),
                 ]);
             }
+
+            $persistedMoves[$moveName] = true;
         }
 
         $deleteLocationsStmt->execute([':pokemon_id' => $pokemonId]);
-        $locationAreasData = apiGet(sprintf('%s/pokemon/%d/encounters', $baseUrl, $pokemonId));
         if (is_array($locationAreasData)) {
             foreach ($locationAreasData as $encounterArea) {
                 if (!is_array($encounterArea)) {
@@ -397,31 +410,55 @@ foreach ($listResponse['results'] as $item) {
             }
         }
 
-        if ($speciesData !== []) {
-            $chainUrl = isset($speciesData['evolution_chain']['url']) ? (string) $speciesData['evolution_chain']['url'] : '';
-            $chainId = extractIdFromUrl($chainUrl);
-
-            if ($chainId !== null && !isset($processedEvolutionChains[$chainId])) {
-                $chainData = apiGet($chainUrl);
-                if (isset($chainData['chain']) && is_array($chainData['chain'])) {
-                    syncEvolutionChain($pdo, $chainId, $chainData['chain'], $evolutionDeleteStmt, $evolutionInsertStmt);
-                    $processedEvolutionChains[$chainId] = true;
-                }
-            }
-        }
-
         $pdo->commit();
         $processed++;
 
         echo sprintf("[%d/%d] Updated #%d %s\n", $processed, $total, $pokemonId, (string) $pokemonData['name']);
     } catch (Throwable $exception) {
-        $pdo->rollBack();
-        fwrite(STDERR, sprintf("Failed #%d: %s\n", $pokemonId, $exception->getMessage()));
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        $failedId = isset($pokemonId) && is_int($pokemonId) ? $pokemonId : 0;
+        fwrite(STDERR, sprintf("Failed #%d: %s\n", $failedId, $exception->getMessage()));
     }
 }
 
-echo sprintf("Done. %d Pokémon synchronized.\n", $processed);
+// Second pass: sync evolution chains after all Pokémon exist in the database
+// to prevent foreign-key constraint failures on fresh installs.
+if ($pendingEvolutionChains !== []) {
+    echo sprintf("Syncing %d evolution chains...\n", count($pendingEvolutionChains));
+    $existingIdsStmt = $pdo->query('SELECT pokemon_id FROM pokemon');
+    $existingPokemonIds = [];
+    if ($existingIdsStmt !== false) {
+        foreach (($existingIdsStmt->fetchAll(PDO::FETCH_COLUMN) ?: []) as $existingId) {
+            $existingPokemonIds[(int) $existingId] = true;
+        }
+    }
 
+    $syncedChains = 0;
+    foreach ($pendingEvolutionChains as $chainId => $chainUrl) {
+        try {
+            $chainData = apiGet($chainUrl);
+            if (!isset($chainData['chain']) || !is_array($chainData['chain'])) {
+                continue;
+            }
+
+            $pdo->beginTransaction();
+            syncEvolutionChain($chainId, $chainData['chain'], $existingPokemonIds, $evolutionDeleteStmt, $evolutionInsertStmt);
+            $pdo->commit();
+            $syncedChains++;
+        } catch (Throwable $exception) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            fwrite(STDERR, sprintf("Failed evolution chain #%d: %s\n", $chainId, $exception->getMessage()));
+        }
+    }
+
+    echo sprintf("Synchronized %d evolution chains.\n", $syncedChains);
+}
+
+echo sprintf("Done. %d Pokémon synchronized.\n", $processed);
 
 function ensureEvolutionMethodColumn(PDO $pdo): void
 {
@@ -434,7 +471,6 @@ function ensureEvolutionMethodColumn(PDO $pdo): void
 
     $pdo->exec('ALTER TABLE pokemon_evolutions ADD COLUMN evolution_method VARCHAR(255) DEFAULT NULL AFTER trigger_name');
 }
-
 
 function ensureGameTmhmMetadataColumns(PDO $pdo): void
 {
@@ -489,6 +525,31 @@ function ensurePokemonJapaneseNameColumn(PDO $pdo): void
     $pdo->exec('ALTER TABLE pokemon ADD COLUMN name_japanese VARCHAR(100) DEFAULT NULL AFTER name');
 }
 
+function ensurePerformanceIndexes(PDO $pdo): void
+{
+    $indexes = [
+        [
+            'table' => 'pokemon_moves',
+            'name' => 'idx_pokemon_moves_version_pokemon',
+            'sql' => 'ALTER TABLE pokemon_moves ADD KEY idx_pokemon_moves_version_pokemon (game_version, pokemon_id)',
+        ],
+        [
+            'table' => 'game_tmhm',
+            'name' => 'idx_game_tmhm_version_move',
+            'sql' => 'ALTER TABLE game_tmhm ADD KEY idx_game_tmhm_version_move (game_version, move_name)',
+        ],
+    ];
+
+    foreach ($indexes as $index) {
+        $stmt = $pdo->query(sprintf("SHOW INDEX FROM %s WHERE Key_name = '%s'", $index['table'], $index['name']));
+        $exists = $stmt !== false ? $stmt->fetch() : false;
+
+        if ($exists === false) {
+            $pdo->exec($index['sql']);
+        }
+    }
+}
+
 /**
  * @param array<string, mixed> $speciesData
  */
@@ -523,33 +584,40 @@ function extractJapanesePokemonName(array $speciesData): ?string
 
 /**
  * @param array<string, mixed> $chainNode
+ * @param array<int, bool> $existingPokemonIds
  */
 function syncEvolutionChain(
-    PDO $pdo,
     int $chainId,
     array $chainNode,
+    array $existingPokemonIds,
     PDOStatement $deleteStmt,
     PDOStatement $insertStmt
 ): void {
     $deleteStmt->execute([':chain_id' => $chainId]);
-    traverseChainNode($chainId, $chainNode, null, 0, $insertStmt);
+    traverseChainNode($chainId, $chainNode, null, 0, $existingPokemonIds, $insertStmt);
 }
 
 /**
  * @param array<string, mixed> $node
+ * @param array<int, bool> $existingPokemonIds
  */
 function traverseChainNode(
     int $chainId,
     array $node,
     ?int $fromPokemonId,
     int $depth,
+    array $existingPokemonIds,
     PDOStatement $insertStmt
 ): void {
     $speciesUrl = isset($node['species']['url']) ? (string) $node['species']['url'] : '';
     $toPokemonId = extractIdFromUrl($speciesUrl);
 
-    if ($toPokemonId === null) {
+    if ($toPokemonId === null || !isset($existingPokemonIds[$toPokemonId])) {
         return;
+    }
+
+    if ($fromPokemonId !== null && !isset($existingPokemonIds[$fromPokemonId])) {
+        $fromPokemonId = null;
     }
 
     $evolutionDetails = (isset($node['evolution_details'][0]) && is_array($node['evolution_details'][0]))
@@ -574,10 +642,9 @@ function traverseChainNode(
         if (!is_array($nextNode)) {
             continue;
         }
-        traverseChainNode($chainId, $nextNode, $toPokemonId, $depth + 1, $insertStmt);
+        traverseChainNode($chainId, $nextNode, $toPokemonId, $depth + 1, $existingPokemonIds, $insertStmt);
     }
 }
-
 
 /**
  * @param array<string, mixed> $details
@@ -668,7 +735,6 @@ function formatEvolutionMethod(array $details): ?string
 
     return implode(', ', array_values(array_unique($parts)));
 }
-
 
 function extractIdFromUrl(string $url): ?int
 {

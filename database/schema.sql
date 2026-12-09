@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS pokemon_moves (
         game_version,
         level_learned_at
     ),
+    KEY idx_pokemon_moves_version_pokemon (game_version, pokemon_id),
     CONSTRAINT fk_pokemon_moves_pokemon FOREIGN KEY (pokemon_id) REFERENCES pokemon (pokemon_id) ON DELETE CASCADE
 );
 
@@ -96,7 +97,8 @@ CREATE TABLE IF NOT EXISTS game_tmhm (
     move_pp SMALLINT UNSIGNED DEFAULT NULL,
     move_max_pp SMALLINT UNSIGNED DEFAULT NULL,
     makes_contact TINYINT(1) DEFAULT NULL,
-    UNIQUE KEY unique_tmhm_per_version (move_name, machine_name, game_version)
+    UNIQUE KEY unique_tmhm_per_version (move_name, machine_name, game_version),
+    KEY idx_game_tmhm_version_move (game_version, move_name)
 );
 
 CREATE TABLE IF NOT EXISTS pokemon_evolutions (

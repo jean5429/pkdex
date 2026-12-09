@@ -1,0 +1,6 @@
+.env
+config/.env
+nohup.out
+.DS_Store
+Thumbs.db
+*.log
